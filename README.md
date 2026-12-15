@@ -58,8 +58,8 @@ window first, auto-widening for quiet games surfaces the wave while it is still 
   `POST /api/review`) on `127.0.0.1:18796`.
 - `prewarm.py` - pre-fills the local cache for common niches.
 
-Telemetry is emitted as JSON lines (`radar_fetch`, `answer_ok`,
-`answer_empty`, with query, row count, cache hit, and seconds).
+Telemetry is emitted as JSON lines. Hosted agent: `radar_fetch`,
+`scan_partial`, `agent_reply`. Local engine: `answer_ok`, `answer_empty`.
 
 ## Run / test locally
 
@@ -72,7 +72,8 @@ python3 agent.py "valorant"
 pip install "uagents>=0.25.5"
 python3 agent.py
 
-# Local web page + API:
+# Local web page + API (needs yt-dlp, Python 3.10-3.12):
+python3 -m pip install -r requirements.txt
 python3 server.py   # http://127.0.0.1:18796
 ```
 

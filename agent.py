@@ -43,6 +43,22 @@ SESSION_TTL = 6 * 3600
 WINDOW_HOURS = 24  # 24h trend window, ranked by views/hour
 VARIANT_BUDGET = 10
 ALL_GAMES_BUDGET = 12
+TURN_BUDGET = 16  # one deadline per chat turn, all branches share it
+EMPTY_CACHE_TTL = 60  # failed/quiet scans retry soon, not after 10m
+_turn_deadline = [None]  # monotonic deadline for the current turn
+
+
+def _deadline(budget):
+    d = time.monotonic() + budget
+    if _turn_deadline[0] is not None:
+        d = min(d, _turn_deadline[0])
+    return d
+
+
+def _time_left():
+    if _turn_deadline[0] is None:
+        return TURN_BUDGET
+    return _turn_deadline[0] - time.monotonic()
 _cache = {}     # (slug, window) -> (fetched_at, rows)
 _sessions = {}  # sender -> {query, rows, shown, lang, updated, history}
 
@@ -260,7 +276,7 @@ def fetch_radar(query, window=WINDOW_HOURS, light=False):
         variants = [query]
     else:
         variants = [query, f"{query} gameplay"]
-    deadline = time.monotonic() + VARIANT_BUDGET
+    deadline = _deadline(VARIANT_BUDGET)
 
     def scan(terms):
         return _fetch_batches(terms, lambda q: _fetch_variant((q, window)),
@@ -281,7 +297,8 @@ def fetch_radar(query, window=WINDOW_HOURS, light=False):
 def get_radar(query, window=WINDOW_HOURS, force=False, light=False):
     key = (slug(query), window)
     hit = _cache.get(key)
-    if hit and not force and time.time() - hit[0] < CACHE_TTL:
+    ttl = CACHE_TTL if (hit and hit[1]) else EMPTY_CACHE_TTL
+    if hit and not force and time.time() - hit[0] < ttl:
         return hit[1], True
     rows = fetch_radar(query, window, light=light)
     if rows or not hit:
@@ -648,8 +665,9 @@ def get_session(session_id):
     return s
 
 
-def remember(session, query, rows, shown, label=None):
-    session.update(query=query, rows=rows, shown=shown, label=label or query)
+def remember(session, query, rows, shown, label=None, window=WINDOW_HOURS):
+    session.update(query=query, rows=rows, shown=shown, label=label or query,
+                   window=window, fetched_at=time.time())
     if query and (not session["history"] or session["history"][-1] != query):
         session["history"].append(query)
         session["history"] = session["history"][-8:]
@@ -703,11 +721,11 @@ def scan_game(query, window=WINDOW_HOURS, force=False):
     Returns (rows, window_used) so replies can label the real window.
     """
     rows, _ = get_radar(query, window, force=force)
-    if not rows:
+    if not rows and _time_left() > 2:
         rows, _ = get_radar(f"{query} gameplay highlights", window, force=force)
     for wider in (48, 168, 720):
-        if rows or window >= wider:
-            break
+        if rows or wider <= window or _time_left() <= 2:
+            continue
         rows, _ = get_radar(query, wider, force=force)
         if rows:
             return rows, wider
@@ -726,7 +744,7 @@ def answer_scan(query, session, lang, top=5, window=WINDOW_HOURS, force=False, l
                f"title, a facet like `mobile fps games`, or say "
                f"`all games` and I'll scan everything.")
         return msg, {"ok": True, "rows": 0, "secs": round(time.time() - t0, 2)}
-    remember(session, query, rows, top, label=label)
+    remember(session, query, rows, top, label=label, window=window)
     return format_rows(query, rows, top, lang, window, label=label), {
         "ok": True, "rows": len(rows), "secs": round(time.time() - t0, 2)}
 
@@ -734,20 +752,21 @@ def answer_scan(query, session, lang, top=5, window=WINDOW_HOURS, force=False, l
 def answer_all_games(session, lang, top=5, window=WINDOW_HOURS, force=False):
     """Scan all games: pool of the biggest titles, merged, views/hour."""
     t0 = time.time()
-    deadline = time.monotonic() + ALL_GAMES_BUDGET
+    deadline = _deadline(ALL_GAMES_BUDGET)
+    completed = [len(ALL_GAMES_POOL)]
     def scan_pool(win):
-        return _fetch_batches(ALL_GAMES_POOL,
+        batches = _fetch_batches(ALL_GAMES_POOL,
                               lambda q: get_radar(q, win, force=force, light=True)[0],
                               deadline, "all games", win)
+        completed[0] = len(batches)
+        return batches
     try:
         rows = _rank_rows(scan_pool(window))
         used = window
         if len(rows) < 5 and window < 48 and time.monotonic() < deadline:
             wider = scan_pool(48)
             if any(wider):
-                if len(wider) < len(ALL_GAMES_POOL):
-                    wider.append(rows)
-                rows, used = _rank_rows(wider), 48
+                rows, used = _rank_rows(wider + [rows]), 48
     except Exception as e:
         log_event("answer_error", query="all games", error=str(e)[:200])
         rows, used = [], window
@@ -755,9 +774,10 @@ def answer_all_games(session, lang, top=5, window=WINDOW_HOURS, force=False):
         return ("No fresh game videos found in the last 24h. "
                 "Try `gta 6` or `mobile fps games`."), {
             "ok": True, "rows": 0, "secs": round(time.time() - t0, 2)}
-    remember(session, "all games", rows, top, label="All Games")
+    remember(session, "all games", rows, top, label="All Games", window=used)
     text = format_rows("all games", rows, top, lang, used, label="All Games")
-    text += f"\n\nScanned {len(ALL_GAMES_POOL)} big games live, ranked by views/hour."
+    text += (f"\n\nResults from {completed[0]} of {len(ALL_GAMES_POOL)} "
+             "selected big games, ranked by views/hour.")
     return text, {"ok": True, "rows": len(rows), "all_games": True,
                   "secs": round(time.time() - t0, 2)}
 
@@ -773,8 +793,10 @@ def answer_compare(a_raw, b_raw, session, lang, window=WINDOW_HOURS):
     b, lb = build_query(b_raw)
     if not a or not b or a.lower() == b.lower():
         return greeting_reply(lang), {"ok": True, "secs": 0}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        (rows_a, _), (rows_b, _) = list(pool.map(lambda q: scan_game(q, window), [a, b]))
+    batches = _fetch_batches([a, b], lambda q: scan_game(q, window)[0],
+                             _deadline(ALL_GAMES_BUDGET), "compare", window)
+    rows_a = batches[0] if len(batches) > 0 else []
+    rows_b = batches[1] if len(batches) > 1 else []
     sa, sb = stats(rows_a), stats(rows_b)
     if not rows_a and not rows_b:
         return answer_scan(a, session, lang, window=window)
@@ -805,8 +827,9 @@ def answer_compare(a_raw, b_raw, session, lang, window=WINDOW_HOURS):
 def answer_suggest(genre, session, lang):
     t0 = time.time()
     games = GENRES.get(genre, DEFAULT_SUGGEST)
-    with ThreadPoolExecutor(max_workers=len(games)) as pool:
-        results = list(pool.map(lambda q: (q, scan_game(q)[0]), games))
+    batches = _fetch_batches(games, lambda q: scan_game(q)[0],
+                             _deadline(ALL_GAMES_BUDGET), "suggest", WINDOW_HOURS)
+    results = list(zip(games, batches))
     ranked = sorted(((q, rows, stats(rows)) for q, rows in results),
                     key=lambda x: -x[2]["top3_avg"])
     ranked = [r for r in ranked if r[1]]
@@ -840,10 +863,12 @@ def answer_followup(raw, session, lang):
     label = session.get("label") or (display(query) if query else query)
 
     # hook / caption variations for the current top pick
-    if rows and re.search(r"\b(hook|caption)\b.*\b(lain|another|variasi|variation|"
-                          r"alternatif|ganti)\b|\b(variasi|variation)\b", low):
-        hooks = hook_variations(rows[0], label)
-        caps = caption_variations(rows[0], label)
+    if rows and re.search(r"\b(another|lain|variasi|variation|alternatif|ganti)\b.*"
+                          r"\b(hook|caption)\b|\b(hook|caption)\b.*\b(lain|another|"
+                          r"variasi|variation|alternatif|ganti)\b|\b(variasi|variation)\b", low):
+        sel = rows[session.get("selected", 0)] if session.get("selected", 0) < len(rows) else rows[0]
+        hooks = hook_variations(sel, label)
+        caps = caption_variations(sel, label)
         head = "🎬 **Hook variations:**"
         lines = [head, ""]
         for i, h in enumerate(hooks, 1):
@@ -856,10 +881,11 @@ def answer_followup(raw, session, lang):
     # pick by ordinal / number
     m = re.search(r"\b(?:yang|the|nomor|no\.?|number|#)\s*"
                   r"(pertama|kedua|ketiga|keempat|kelima|first|second|third|"
-                  r"fourth|fifth|\d)\b", low)
+                  r"fourth|fifth|\d{1,2})\b", low)
     if rows and m and not re.search(r"\b(kenapa|why)\b", low):
-        idx = ORDINAL.get(m.group(1), 0)
-        if idx < len(rows):
+        idx = ORDINAL.get(m.group(1), int(m.group(1)) - 1 if m.group(1).isdigit() else 0)
+        if 0 <= idx < len(rows):
+            session["selected"] = idx
             r = rows[idx]
             hook, caption = hook_caption(r, label)
             head = f"🎯 **Pick #{idx + 1}: {label}**"
@@ -881,19 +907,25 @@ def answer_followup(raw, session, lang):
                              r"show all|lihat semua)", low):
         top = parse_top(low, default=min(10, session.get("shown", 5) + 5))
         session["shown"] = top
-        return format_rows(query, rows, top, lang, label=label), {"ok": True, "followup": "more"}
+        return format_rows(query, rows, top, lang, session.get("window", WINDOW_HOURS), label=label), {"ok": True, "followup": "more"}
 
     # newest first instead of fastest
     if rows and re.fullmatch(r"(yang\s+)?(terbaru|newest|paling baru|latest|"
                              r"newest first)", low):
         newest = sorted(rows, key=lambda r: r["age_hours"])
-        return format_rows(query, newest, session.get("shown", 5), lang, label=label), \
+        session["rows"] = newest
+        return format_rows(query, newest, session.get("shown", 5), lang, session.get("window", WINDOW_HOURS), label=label), \
             {"ok": True, "followup": "newest"}
 
     # refresh the same game
     if query and re.fullmatch(r"(refresh|ulang|update|cek lagi|scan lagi|"
                               r"refresh now)", low):
+        if query == "all games":
+            return answer_all_games(session, lang, top=session.get("shown", 5),
+                                    window=session.get("window", WINDOW_HOURS),
+                                    force=True)
         return answer_scan(query, session, lang, top=session.get("shown", 5),
+                           window=session.get("window", WINDOW_HOURS),
                            force=True, label=label)
 
     # why is #1 winning / advice on the current result
@@ -1140,6 +1172,7 @@ def non_game_reply(raw, lang="en"):
 def answer(raw, session_id="local"):
     """One agent turn. Returns (text, meta)."""
     t0 = time.time()
+    _turn_deadline[0] = time.monotonic() + TURN_BUDGET
     session = get_session(session_id)
     raw = (raw or "").strip()
     # mentions never carry intent
@@ -1261,7 +1294,13 @@ try:
                 _sessions[sender] = stored
         except Exception as e:
             ctx.logger.info(f"session load failed: {e}")
-        text, meta = await asyncio.to_thread(answer, raw, sender)
+        try:
+            text, meta = await asyncio.to_thread(answer, raw, sender)
+        except Exception as e:
+            ctx.logger.info(f"answer failed: {e}")
+            text = ("Sorry, that scan hit a snag. Try again in a moment, "
+                    "or send `all games`.")
+            meta = {"ok": False, "error": str(e)[:200]}
         try:
             ctx.storage.set(f"session:{sender}", _sessions.get(sender, {}))
         except Exception as e:

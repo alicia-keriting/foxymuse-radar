@@ -4,7 +4,7 @@ Search variants merged + deduped, ages from channel RSS (exact) or
 search-page relative text,
 ranked by views/hour. Results cached per niche so agent replies stay <20s.
 """
-import json, os, re, subprocess, sys, time, urllib.request
+import hashlib, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 from datetime import datetime
 from importlib.util import find_spec
 from pathlib import Path
@@ -77,6 +77,9 @@ def rss_ages(channel_ids):
     return out
 
 def ytdlp_json(url, args=()):
+    import shutil
+    if not find_spec("yt_dlp") and not shutil.which("yt-dlp"):
+        raise RuntimeError("yt-dlp is not installed. Run: python3 -m pip install -r requirements.txt")
     cmd = [sys.executable, "-m", "yt_dlp"] if find_spec("yt_dlp") else ["yt-dlp"]
     cmd += ["--no-config", "--no-warnings", "--no-progress", "-J"]
     cookies = os.environ.get("YTDLP_COOKIES")
@@ -95,7 +98,7 @@ def fetch_radar(query, hours=48, limit=25):
     """Live fetch via yt-dlp flat search. Returns rows ranked views/hour."""
     entries, seen, rel = [], set(), {}
     for variant in ["{q}", "{q} gameplay"]:
-        q = variant.format(q=query).replace(" ", "+")
+        q = urllib.parse.quote_plus(variant.format(q=query))
         url = f"https://www.youtube.com/results?search_query={q}{UPLOAD_DATE_SORT}"
         try:
             flat = ytdlp_json(url, ["--flat-playlist", "--playlist-end", str(limit)])
@@ -115,7 +118,9 @@ def fetch_radar(query, hours=48, limit=25):
     rows = []
     for e in entries:
         is_live = e.get("live_status") == "is_live"
-        v = e.get("concurrent_view_count") or e.get("view_count") or 0
+        # Live watchers only from the concurrent count. Zero stays zero;
+        # total views must never pose as current watchers.
+        v = (e.get("concurrent_view_count") or 0) if is_live else (e.get("view_count") or 0)
         if is_live:
             age = 0
         elif e.get("id") in rss: age = max(0.25, (now - rss[e["id"]]) / 3600)
@@ -131,18 +136,32 @@ def fetch_radar(query, hours=48, limit=25):
     rows.sort(key=lambda r: -r["views_per_hour"])
     return rows
 
-def slug(q): return re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-") or "niche"
+def slug(q):
+    base = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-") or "niche"
+    return base + "-" + hashlib.sha1(q.strip().lower().encode()).hexdigest()[:8]
 
 def get_radar(query, force=False):
     """Cached radar per niche (TTL 2h). Returns (rows, cached_bool, fetched_at)."""
     p = CACHE / f"{slug(query)}.json"
-    if p.exists() and not force:
-        d = json.loads(p.read_text())
-        if time.time() - d["fetched_at"] < CACHE_TTL:
-            return d["rows"], True, d["fetched_at"]
-    rows = fetch_radar(query)
+    old = None
+    if p.exists():
+        try:
+            old = json.loads(p.read_text())
+        except Exception:
+            old = None  # corrupt cache is a miss, not a crash
+    if old and not force and old.get("query") == query and \
+            time.time() - old["fetched_at"] < (CACHE_TTL if old.get("rows") else 300):
+        return old["rows"], True, old["fetched_at"]
+    try:
+        rows = fetch_radar(query)
+    except Exception:
+        if old and old.get("rows"):
+            return old["rows"], True, old["fetched_at"]  # keep last good
+        raise
     fetched = time.time()
-    p.write_text(json.dumps({"query": query, "fetched_at": fetched, "rows": rows}))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"query": query, "fetched_at": fetched, "rows": rows}))
+    tmp.replace(p)  # atomic: readers never see a partial file
     log_event("radar_fetch", query=query, rows=len(rows))
     return rows, False, fetched
 
@@ -152,7 +171,7 @@ def hook_caption(row, query):
     hook = core.upper() if len(core) > 8 else f"{query.upper()} IS BLOWING UP RIGHT NOW"
     caption = (f"{core} — rising at {row['views_per_hour']:,} views/hour. "
                f"Credit: {row['channel']} Source: {row['url']} "
-               f"#{slug(query).replace('-','')} #gaming #clips")
+               f"#{re.sub(r'[^a-z0-9]', '', query.lower()) or 'gaming'} #gaming #clips")
     return hook, caption
 
 def answer(query, top=5):
