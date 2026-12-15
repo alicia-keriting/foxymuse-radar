@@ -93,6 +93,9 @@ the point of the tool.
 
 - Views/hour for videos older than a day is estimated from relative
   upload-time text ("2 days ago"), so ages are coarse (24h / 48h buckets).
+  Those rates are shown with a leading tilde, like ~1,234/h.
+- Scans run against a time budget and return partial results rather than
+  hanging on one slow fetch.
 - Live streams are included and labelled LIVE, ranked by current
   watchers, so stream scans show what is live now plus stream videos.
   Shorts-length videos are filtered out on purpose: the output is

@@ -4,8 +4,9 @@ Search variants merged + deduped, ages from channel RSS (exact) or
 search-page relative text,
 ranked by views/hour. Results cached per niche so agent replies stay <20s.
 """
-import json, re, sys, time, urllib.request
+import json, os, re, subprocess, sys, time, urllib.request
 from datetime import datetime
+from importlib.util import find_spec
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -75,17 +76,30 @@ def rss_ages(channel_ids):
         time.sleep(0.3)
     return out
 
+def ytdlp_json(url, args=()):
+    cmd = [sys.executable, "-m", "yt_dlp"] if find_spec("yt_dlp") else ["yt-dlp"]
+    cmd += ["--no-config", "--no-warnings", "--no-progress", "-J"]
+    cookies = os.environ.get("YTDLP_COOKIES")
+    if cookies and Path(cookies).is_file():
+        cmd += ["--cookies", cookies]
+    try:
+        result = subprocess.run([*cmd, *args, url], capture_output=True, check=True, timeout=120)
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise RuntimeError("Video search failed.") from None
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid video search result.")
+    return data
+
 def fetch_radar(query, hours=48, limit=25):
     """Live fetch via yt-dlp flat search. Returns rows ranked views/hour."""
-    sys.path.insert(0, str(Path.home() / "workspace/gtavi-claudecode/scripts"))
-    from common import ytdlp_json
     entries, seen, rel = [], set(), {}
     for variant in ["{q}", "{q} gameplay"]:
         q = variant.format(q=query).replace(" ", "+")
         url = f"https://www.youtube.com/results?search_query={q}{UPLOAD_DATE_SORT}"
         try:
             flat = ytdlp_json(url, ["--flat-playlist", "--playlist-end", str(limit)])
-        except SystemExit:
+        except (SystemExit, Exception):
             continue
         for e in flat.get("entries", []):
             if e.get("url") and "/shorts/" not in e["url"] and e.get("id") not in seen:

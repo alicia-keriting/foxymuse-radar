@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -41,6 +41,8 @@ UPLOAD_DATE_SORT = "&sp=CAI%253D"  # YouTube search sort: upload date
 CACHE_TTL = 10 * 60  # fresh window; 'refresh' forces a new scan
 SESSION_TTL = 6 * 3600
 WINDOW_HOURS = 24  # 24h trend window, ranked by views/hour
+VARIANT_BUDGET = 10
+ALL_GAMES_BUDGET = 12
 _cache = {}     # (slug, window) -> (fetched_at, rows)
 _sessions = {}  # sender -> {query, rows, shown, lang, updated, history}
 
@@ -153,7 +155,8 @@ def parse_search_html(html, window=WINDOW_HOURS):
         views_text = (_text(vr.get("viewCountText"))
                       or _text(vr.get("shortViewCountText")))
         views = parse_views(views_text)
-        age = parse_age_hours(_text(vr.get("publishedTimeText")))
+        age_text = _text(vr.get("publishedTimeText"))
+        age = parse_age_hours(age_text)
         dur = parse_length_min(_text(vr.get("lengthText")))
         # Live now: LIVE badge and/or a watching count, no length and no
         # published time. Live streams are part of the radar (all games and
@@ -190,6 +193,7 @@ def parse_search_html(html, window=WINDOW_HOURS):
             "watching": None,
             "is_live": False,
             "age_hours": round(age, 1),
+            "age_approx": age >= 24 and bool(re.search(r"\d+\s*(?:days?|d|weeks?|w)\b", age_text, re.I)),
             "duration_min": round(dur),
             "channel": _text(vr.get("ownerText")),
             "title": _text(vr.get("title")),
@@ -205,19 +209,50 @@ def _fetch_variant(args):
     url = f"https://www.youtube.com/results?search_query={q}{UPLOAD_DATE_SORT}"
     try:
         req = urllib.request.Request(url, headers=UA)
-        html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace")
+        html = urllib.request.urlopen(req, timeout=15).read(4_000_001).decode("utf-8", "replace")
         return parse_search_html(html, window)
     except Exception as e:
         log_event("fetch_error", query=query, error=str(e)[:200])
         return []
 
 
+def _fetch_batches(queries, fetch, deadline, query, window):
+    batches = {}
+    pool = ThreadPoolExecutor(max_workers=len(queries))
+    try:
+        futures = {pool.submit(fetch, q): q for q in queries}
+        for future in as_completed(futures, timeout=max(0, deadline - time.monotonic())):
+            q = futures[future]
+            try:
+                batches[q] = future.result()
+            except Exception as e:
+                log_event("fetch_error", query=q, error=str(e)[:200])
+    except FuturesTimeoutError:
+        pass
+    finally:
+        # A context manager would wait for running requests after the deadline.
+        pool.shutdown(wait=False, cancel_futures=True)
+    if len(batches) < len(queries):
+        log_event("scan_partial", query=query, window=window,
+                  completed=len(batches), total=len(queries))
+    # Keep the original priority for duplicate videos and tied rates.
+    return [batches[q] for q in queries if q in batches]
+
+
+def _rank_rows(batches):
+    merged = {}
+    for batch in batches:
+        for row in batch:
+            merged.setdefault(row["video_id"], row)
+    return sorted(merged.values(), key=lambda r: -r["views_per_hour"])
+
+
 def fetch_radar(query, window=WINDOW_HOURS, light=False):
     """Search variants in parallel, deduped, ranked by views/hour.
 
     Works for any game title: the bare title catches news/trailers, the
-    gameplay variant catches clip-worthy moments. `light` = one variant,
-    used when scanning several candidate games at once.
+    gameplay variant catches clip-worthy moments. A light scan adds gameplay
+    only when the title search finds fewer than five videos.
     """
     if light or re.search(r"\b(gameplay|highlights?|walkthrough|trailer|stream|"
                           r"guide|tutorial|update|leak|secrets?|montage|fails?|"
@@ -225,20 +260,21 @@ def fetch_radar(query, window=WINDOW_HOURS, light=False):
         variants = [query]
     else:
         variants = [query, f"{query} gameplay"]
-    rows, seen = [], set()
-    with ThreadPoolExecutor(max_workers=len(variants)) as pool:
-        for batch in pool.map(_fetch_variant, [(v, window) for v in variants]):
-            for r in batch:
-                if r["video_id"] not in seen:
-                    seen.add(r["video_id"])
-                    rows.append(r)
+    deadline = time.monotonic() + VARIANT_BUDGET
+
+    def scan(terms):
+        return _fetch_batches(terms, lambda q: _fetch_variant((q, window)),
+                              deadline, query, window)
+
+    rows = _rank_rows(scan(variants))
+    if light and len(rows) < 5 and time.monotonic() < deadline:
+        rows = _rank_rows([rows] + scan([f"{query} gameplay"]))
     if not re.search(r"\b(sports?|football|nba|nfl|fifa|efootball|mlb|nhl|"
                      r"rocket league)\b", query, re.I):
         rows = [r for r in rows
                 if r["channel"].strip().upper() not in {"NFL", "NBA", "MLB", "NHL"}
                 and not re.search(r"\b(NFL|NBA|MLB|NHL)\b|FULL GAME HIGHLIGHTS",
                                   r["title"], re.I)]
-    rows.sort(key=lambda r: -r["views_per_hour"])
     return rows
 
 
@@ -649,7 +685,8 @@ def format_rows(query, rows, top, lang="en", window=WINDOW_HOURS, label=None):
                          f"\u00b7 {r['channel']} \u00b7 live now "
                          f"\u00b7 [Watch]({r['url']})")
         else:
-            lines.append(f"**{i}. {r['views_per_hour']:,}/h** \u2014 {title} "
+            prefix = "~" if r.get("age_approx") else ""
+            lines.append(f"**{i}. {prefix}{r['views_per_hour']:,}/h** \u2014 {title} "
                          f"\u00b7 {r['channel']} \u00b7 {age_label(r['age_hours'])} "
                          f"\u00b7 [Watch]({r['url']})")
         lines.append("")
@@ -697,24 +734,20 @@ def answer_scan(query, session, lang, top=5, window=WINDOW_HOURS, force=False, l
 def answer_all_games(session, lang, top=5, window=WINDOW_HOURS, force=False):
     """Scan all games: pool of the biggest titles, merged, views/hour."""
     t0 = time.time()
+    deadline = time.monotonic() + ALL_GAMES_BUDGET
     def scan_pool(win):
-        with ThreadPoolExecutor(max_workers=len(ALL_GAMES_POOL)) as pool:
-            results = list(pool.map(
-                lambda q: get_radar(q, win, force=force, light=True)[0],
-                ALL_GAMES_POOL))
-        rows, seen = [], set()
-        for batch in results:
-            for r in batch:
-                if r["video_id"] not in seen:
-                    seen.add(r["video_id"])
-                    rows.append(r)
-        rows.sort(key=lambda r: -r["views_per_hour"])
-        return rows
+        return _fetch_batches(ALL_GAMES_POOL,
+                              lambda q: get_radar(q, win, force=force, light=True)[0],
+                              deadline, "all games", win)
     try:
-        rows = scan_pool(window)
+        rows = _rank_rows(scan_pool(window))
         used = window
-        if len(rows) < 5 and window < 48:
-            rows, used = scan_pool(48), 48
+        if len(rows) < 5 and window < 48 and time.monotonic() < deadline:
+            wider = scan_pool(48)
+            if any(wider):
+                if len(wider) < len(ALL_GAMES_POOL):
+                    wider.append(rows)
+                rows, used = _rank_rows(wider), 48
     except Exception as e:
         log_event("answer_error", query="all games", error=str(e)[:200])
         rows, used = [], window
