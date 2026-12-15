@@ -1,0 +1,9 @@
+[project]
+name = "trend-to-clip-radar"
+version = "0.1.0"
+description = "Fastest-rising videos by views/hour + hook and caption draft, as an ASI:One / Agentverse agent"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "uagents>=0.25.5",
+]

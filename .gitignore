@@ -1,0 +1,14 @@
+# Secrets — never commit
+private_keys.json
+*.key
+*.pem
+.env
+.env.*
+
+# Local runtime state
+cache/
+telemetry.jsonl
+reviews.jsonl
+__pycache__/
+.venv/
+*.log
